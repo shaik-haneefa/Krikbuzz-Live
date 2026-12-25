@@ -2,11 +2,11 @@ import axios from 'axios';
 import { getEnv } from './env';
 
 const { VITE_API_URL, VITE_WS_URL } = getEnv();
-const API_BASE_URL = VITE_API_URL.replace(/\/$/, '');
+const API_BASE_URL = String(VITE_API_URL || '').trim().replace(/\/$/, '');
 
 const api = axios.create({
   baseURL: API_BASE_URL,
-  timeout: 15000,
+  timeout: 45000,
   headers: {
     'Content-Type': 'application/json'
   }
@@ -25,9 +25,10 @@ export function getApiErrorMessage(err, fallback = 'Something went wrong. Please
 }
 
 export function buildWsUrl(matchId, sinceSeq = 0) {
-  const configuredWs = VITE_WS_URL.replace(/\/$/, '');
+  const configuredWs = String(VITE_WS_URL || '').trim().replace(/\/$/, '');
   if (configuredWs) {
-    return `${configuredWs}/ws?matchId=${encodeURIComponent(matchId)}&since=${encodeURIComponent(sinceSeq)}`;
+    const wsBase = configuredWs.replace(/^http/i, 'ws');
+    return `${wsBase}/ws?matchId=${encodeURIComponent(matchId)}&since=${encodeURIComponent(sinceSeq)}`;
   }
 
   if (API_BASE_URL) {

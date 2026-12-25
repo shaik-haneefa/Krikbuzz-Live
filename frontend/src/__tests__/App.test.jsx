@@ -303,4 +303,42 @@ describe('Frontend Component & Integration Tests', () => {
     });
     expect(openedWsUrls.some((u) => u.includes('matchId=low-match&since=500'))).toBe(false);
   });
+
+  test('API client uses relative Vite proxy locally and configured Render backend URLs in production', () => {
+    jest.isolateModules(() => {
+      jest.dontMock('../api/client');
+      jest.doMock('../api/env', () => ({
+        getEnv: () => ({ VITE_API_URL: '', VITE_WS_URL: '' })
+      }));
+      const localClient = require('../api/client');
+      expect(localClient.default.defaults.baseURL).toBe('');
+      expect(localClient.default.defaults.timeout).toBe(45000);
+      expect(localClient.buildWsUrl('demo', 5)).toBe('ws://localhost/ws?matchId=demo&since=5');
+    });
+
+    jest.isolateModules(() => {
+      jest.dontMock('../api/client');
+      jest.doMock('../api/env', () => ({
+        getEnv: () => ({
+          VITE_API_URL: 'https://krikbuzz-live-0wxr.onrender.com/',
+          VITE_WS_URL: 'wss://krikbuzz-live-0wxr.onrender.com/'
+        })
+      }));
+      const prodClient = require('../api/client');
+      expect(prodClient.default.defaults.baseURL).toBe('https://krikbuzz-live-0wxr.onrender.com');
+      expect(prodClient.buildWsUrl('demo', 5)).toBe('wss://krikbuzz-live-0wxr.onrender.com/ws?matchId=demo&since=5');
+    });
+
+    jest.isolateModules(() => {
+      jest.dontMock('../api/client');
+      jest.doMock('../api/env', () => ({
+        getEnv: () => ({
+          VITE_API_URL: 'https://krikbuzz-live-0wxr.onrender.com',
+          VITE_WS_URL: ''
+        })
+      }));
+      const derivedWsClient = require('../api/client');
+      expect(derivedWsClient.buildWsUrl('demo', 7)).toBe('wss://krikbuzz-live-0wxr.onrender.com/ws?matchId=demo&since=7');
+    });
+  });
 });

@@ -1,8 +1,8 @@
 const express = require('express');
 const { getDb } = require('../db');
 const { AppError } = require('../middleware/errorHandler');
-const { authenticate, requireRole } = require('../middleware/auth');
-const { createUserRateLimitMiddleware } = require('../middleware/rateLimit');
+const { authenticate, optionalAuth, requireRole } = require('../middleware/auth');
+const { apiRateLimiter, createUserRateLimitMiddleware } = require('../middleware/rateLimit');
 const { formatMatchScoreboard } = require('../services/matchFormatter');
 const {
   submitPrediction,
@@ -119,6 +119,8 @@ router.get('/:id/balls', (req, res, next) => {
   try {
     const match = requireMatch(req.params.id);
     const rawSince = req.query.since;
+    const cycleParam = req.query.cycle;
+    const rawLimit = req.query.limit;
     let since = 0;
 
     if (rawSince !== undefined && rawSince !== '') {
@@ -129,9 +131,53 @@ router.get('/:id/balls', (req, res, next) => {
       since = parsed;
     }
 
-    const balls = getDb()
-      .prepare('SELECT * FROM balls WHERE match_id = ? AND seq > ? ORDER BY seq ASC')
-      .all(match.id, since);
+    let limit = null;
+    if (rawLimit !== undefined && rawLimit !== '') {
+      const parsedLimit = Number(rawLimit);
+      if (!Number.isInteger(parsedLimit) || parsedLimit < 1 || parsedLimit > 500) {
+        throw new AppError(400, 'Query parameter "limit" must be an integer between 1 and 500', 'VALIDATION_ERROR');
+      }
+      limit = parsedLimit;
+    }
+
+    const db = getDb();
+    let balls;
+
+    if (cycleParam === 'current') {
+      if (limit !== null) {
+        balls = db
+          .prepare(
+            `SELECT * FROM (
+               SELECT * FROM balls
+               WHERE match_id = ? AND cycle = ? AND seq > ?
+               ORDER BY seq DESC
+               LIMIT ?
+             ) ORDER BY seq ASC`
+          )
+          .all(match.id, match.current_cycle, since, limit);
+      } else {
+        balls = db
+          .prepare(
+            'SELECT * FROM balls WHERE match_id = ? AND cycle = ? AND seq > ? ORDER BY seq ASC'
+          )
+          .all(match.id, match.current_cycle, since);
+      }
+    } else if (limit !== null) {
+      balls = db
+        .prepare(
+          `SELECT * FROM (
+             SELECT * FROM balls
+             WHERE match_id = ? AND seq > ?
+             ORDER BY seq DESC
+             LIMIT ?
+           ) ORDER BY seq ASC`
+        )
+        .all(match.id, since, limit);
+    } else {
+      balls = db
+        .prepare('SELECT * FROM balls WHERE match_id = ? AND seq > ? ORDER BY seq ASC')
+        .all(match.id, since);
+    }
 
     return res.status(200).json({ balls });
   } catch (err) {
@@ -262,7 +308,14 @@ router.get('/:id/stats', (req, res, next) => {
   }
 });
 
-router.post('/:id/ask', async (req, res, next) => {
+const askRateLimit = createUserRateLimitMiddleware({
+  limiter: apiRateLimiter,
+  maxRequests: Number(process.env.ASK_RATE_LIMIT_MAX || 15),
+  windowMs: Number(process.env.ASK_RATE_LIMIT_WINDOW_MS || 60000),
+  keyPrefix: 'ask'
+});
+
+router.post('/:id/ask', optionalAuth, askRateLimit, async (req, res, next) => {
   try {
     const question = typeof req.body?.question === 'string' ? req.body.question.trim() : '';
     if (!question || question.length > 400) {

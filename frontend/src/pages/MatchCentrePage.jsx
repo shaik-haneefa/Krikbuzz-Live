@@ -34,6 +34,7 @@ export default function MatchCentrePage() {
   const [myPredictions, setMyPredictions] = useState([]);
   const [chatMessages, setChatMessages] = useState([]);
   const [loading, setLoading] = useState(true);
+  const [loadedMatchId, setLoadedMatchId] = useState(null);
   const [error, setError] = useState('');
   const [mobileTab, setMobileTab] = useState(0);
 
@@ -57,7 +58,7 @@ export default function MatchCentrePage() {
 
     Promise.all([
       api.get(`/api/matches/${id}`),
-      api.get(`/api/matches/${id}/balls?since=0`),
+      api.get(`/api/matches/${id}/balls?since=0&cycle=current&limit=180`),
       api.get(`/api/matches/${id}/leaderboard`),
       api.get(`/api/matches/${id}/chat?limit=50`),
       isAuthenticated ? api.get(`/api/matches/${id}/predictions/me`) : Promise.resolve({ data: { predictions: [] } })
@@ -70,6 +71,7 @@ export default function MatchCentrePage() {
         setLeaderboard(lbRes.data.leaderboard || []);
         setChatMessages(chatRes.data.messages || []);
         setMyPredictions(myPredRes.data.predictions || []);
+        setLoadedMatchId(id);
       })
       .catch((err) => {
         if (active) setError(getApiErrorMessage(err, 'Failed to load match centre.'));
@@ -83,9 +85,14 @@ export default function MatchCentrePage() {
     };
   }, [id, isAuthenticated]);
 
-  const highestLoadedSeq = balls.length > 0 ? balls[0].seq : match?.last_seq || 0;
+  const isMatchReady = loadedMatchId === id && !loading && !error;
+  const highestLoadedSeq = isMatchReady
+    ? balls.length > 0
+      ? balls[0].seq
+      : match?.last_seq || 0
+    : 0;
 
-  const { connectionState } = useMatchSocket(loading || error ? null : id, highestLoadedSeq, {
+  const { connectionState } = useMatchSocket(isMatchReady ? id : null, highestLoadedSeq, {
     onBall: (payload) => {
       if (payload.match) {
         setMatch(payload.match);

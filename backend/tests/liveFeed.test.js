@@ -142,5 +142,65 @@ describe('Phase 3: Scoring Engine, Persistence & Simulator', () => {
     expect(cycle2Ball.ball.cycle).toBe(2);
     expect(cycle2Ball.match.current_cycle).toBe(2);
     expect(cycle2Ball.match.score).toBe(1);
+
+    // Current-cycle initial loading returns only cycle 2 balls while preserving cycle 1 history
+    const currentCycleBalls = await request(app).get('/api/matches/demo/balls?since=0&cycle=current');
+    expect(currentCycleBalls.statusCode).toBe(200);
+    expect(currentCycleBalls.body.balls.map((b) => b.seq)).toEqual([2]);
+
+    const allBalls = await request(app).get('/api/matches/demo/balls?since=0');
+    expect(allBalls.statusCode).toBe(200);
+    expect(allBalls.body.balls.map((b) => b.seq)).toEqual([1, 2]);
+  });
+
+  test('P1 Cricket scoring validation: accepts valid extra+wicket combos and rejects impossible dismissals', async () => {
+    await request(app)
+      .post('/api/matches')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({
+        id: 'wicket-rules',
+        title: 'Wicket Rules Match',
+        team_a: 'Mumbai Strikers',
+        team_b: 'Bengaluru Royals',
+        overs_limit: 5
+      });
+
+    // Valid: wide + stumped (legal balls stays 0)
+    const wideStumped = await request(app)
+      .post('/api/matches/wicket-rules/simulate')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ action: 'step', delivery: { extra_type: 'wide', extra_runs: 1, is_wicket: true, wicket_type: 'stumped' } });
+    expect(wideStumped.statusCode).toBe(200);
+    expect(wideStumped.body.ball.wicket_type).toBe('stumped');
+    expect(wideStumped.body.match.wickets).toBe(1);
+    expect(wideStumped.body.match.overs).toBe('0.0');
+
+    // Valid: noball + run out (legal balls stays 0)
+    const nbRunOut = await request(app)
+      .post('/api/matches/wicket-rules/simulate')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ action: 'step', delivery: { extra_type: 'noball', extra_runs: 1, batsman_runs: 1, is_wicket: true, wicket_type: 'run out' } });
+    expect(nbRunOut.statusCode).toBe(200);
+    expect(nbRunOut.body.ball.wicket_type).toBe('run out');
+    expect(nbRunOut.body.match.wickets).toBe(2);
+    expect(nbRunOut.body.match.overs).toBe('0.0');
+
+    // Invalid combinations -> 400
+    const invalidCombos = [
+      { extra_type: 'noball', extra_runs: 1, is_wicket: true, wicket_type: 'bowled' },
+      { extra_type: 'noball', extra_runs: 1, is_wicket: true, wicket_type: 'caught' },
+      { extra_type: 'wide', extra_runs: 1, is_wicket: true, wicket_type: 'lbw' },
+      { extra_type: 'bye', extra_runs: 1, is_wicket: true, wicket_type: 'caught' },
+      { batsman_runs: 0, is_wicket: true, wicket_type: 'retired hurt' },
+      { batsman_runs: 0, is_wicket: false, wicket_type: 'bowled' }
+    ];
+
+    for (const delivery of invalidCombos) {
+      const bad = await request(app)
+        .post('/api/matches/wicket-rules/simulate')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({ action: 'step', delivery });
+      expect(bad.statusCode).toBe(400);
+    }
   });
 });

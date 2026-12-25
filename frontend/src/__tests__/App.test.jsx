@@ -24,8 +24,12 @@ jest.mock('../api/client', () => {
   };
 });
 
+const openedWsUrls = [];
+
 class MockWebSocket {
-  constructor() {
+  constructor(url) {
+    this.url = url;
+    openedWsUrls.push(url);
     this.readyState = 1;
     setTimeout(() => {
       this.onopen?.();
@@ -79,6 +83,7 @@ describe('Frontend Component & Integration Tests', () => {
   beforeEach(() => {
     localStorage.clear();
     jest.clearAllMocks();
+    openedWsUrls.length = 0;
     api.get.mockResolvedValue({ data: {} });
   });
 
@@ -112,16 +117,26 @@ describe('Frontend Component & Integration Tests', () => {
     expect(localStorage.getItem('krikbuzz_token')).toBe('jwt-123');
   });
 
-  test('SignupPage enforces password length validation and shows server errors', async () => {
+  test('SignupPage enforces 8-char, complexity, and 72-byte UTF-8 password validation', async () => {
     const user = userEvent.setup();
     renderWithProviders(<SignupPage />, ['/signup']);
 
     await user.type(screen.getByLabelText(/full name/i), 'Test Fan');
     await user.type(screen.getByLabelText(/email address/i), 'fan@example.com');
-    await user.type(screen.getByLabelText(/password/i), '123');
+    await user.type(screen.getByLabelText(/password/i), 'Pass12');
     await user.click(screen.getByRole('button', { name: /sign up/i }));
+    expect(screen.getByRole('alert')).toHaveTextContent(/at least 8 characters/i);
 
-    expect(screen.getByText(/password must be at least 6 characters/i)).toBeInTheDocument();
+    const pwInput = screen.getByLabelText(/password/i);
+    await user.clear(pwInput);
+    await user.type(pwInput, 'lowercase123');
+    await user.click(screen.getByRole('button', { name: /sign up/i }));
+    expect(screen.getByRole('alert')).toHaveTextContent(/uppercase, lowercase, and a number/i);
+
+    await user.clear(pwInput);
+    await user.type(pwInput, 'Aa1' + '😀'.repeat(18));
+    await user.click(screen.getByRole('button', { name: /sign up/i }));
+    expect(screen.getByRole('alert')).toHaveTextContent(/72 UTF-8 bytes/i);
   });
 
   test('MatchCentrePage renders loading state, error state, and live match data', async () => {
@@ -222,9 +237,70 @@ describe('Frontend Component & Integration Tests', () => {
       <PredictionsPanel
         match={{ ...SAMPLE_MATCH, current_innings: 1, current_over: 20, balls_in_current_over: 2 }}
         recentBalls={[]}
-        myPredictions={[]}
+        myPredictions={[
+          { id: 1, innings: 1, over_number: 1, bucket: '6-10', points_awarded: 10, actual_runs: 8, actual_bucket: '6-10' },
+          { id: 2, innings: 1, over_number: 2, bucket: '11+', points_awarded: 0, actual_runs: null, actual_bucket: null }
+        ]}
       />
     );
     expect(screen.getByText(/Inn 2 • Over 1/i)).toBeInTheDocument();
+    expect(screen.getByText(/\+10 pts \(8r\)/i)).toBeInTheDocument();
+    expect(screen.getByText(/Void – 0 points/i)).toBeInTheDocument();
+  });
+
+  test('MatchCentrePage loads current cycle balls and resets WebSocket lastSeqRef when switching from high-seq to low-seq match', async () => {
+    const { Link } = require('react-router-dom');
+    const user = userEvent.setup();
+    const requestedBallUrls = [];
+
+    api.get.mockImplementation((url) => {
+      if (url === '/api/matches/high-match') {
+        return Promise.resolve({
+          data: { match: { ...SAMPLE_MATCH, id: 'high-match', last_seq: 500, current_cycle: 3 } }
+        });
+      }
+      if (url === '/api/matches/low-match') {
+        return Promise.resolve({
+          data: { match: { ...SAMPLE_MATCH, id: 'low-match', last_seq: 12, current_cycle: 1 } }
+        });
+      }
+      if (url.includes('/balls')) {
+        requestedBallUrls.push(url);
+        if (url.includes('high-match')) {
+          return Promise.resolve({ data: { balls: [{ seq: 500, cycle: 3, event_label: '4', over_display: '1.1', bowler: 'B', batsman: 'A', team_runs: 4, team_wickets: 0, team_overs: '0.1', innings: 1, total_runs: 4 }] } });
+        }
+        return Promise.resolve({ data: { balls: [{ seq: 12, cycle: 1, event_label: '1', over_display: '2.0', bowler: 'B', batsman: 'A', team_runs: 12, team_wickets: 0, team_overs: '2.0', innings: 1, total_runs: 1 }] } });
+      }
+      if (url.includes('/leaderboard')) return Promise.resolve({ data: { leaderboard: [] } });
+      if (url.includes('/chat')) return Promise.resolve({ data: { messages: [] } });
+      return Promise.resolve({ data: {} });
+    });
+
+    renderWithProviders(
+      <Routes>
+        <Route
+          path="/matches/:id"
+          element={
+            <>
+              <Link to="/matches/low-match">Switch Low</Link>
+              <MatchCentrePage />
+            </>
+          }
+        />
+      </Routes>,
+      ['/matches/high-match']
+    );
+
+    await waitFor(() => {
+      expect(openedWsUrls.some((u) => u.includes('matchId=high-match&since=500'))).toBe(true);
+    });
+    expect(requestedBallUrls[0]).toContain('cycle=current');
+
+    await user.click(screen.getByRole('link', { name: 'Switch Low' }));
+
+    await waitFor(() => {
+      expect(openedWsUrls.some((u) => u.includes('matchId=low-match&since=12'))).toBe(true);
+    });
+    expect(openedWsUrls.some((u) => u.includes('matchId=low-match&since=500'))).toBe(false);
   });
 });

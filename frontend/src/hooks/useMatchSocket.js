@@ -4,17 +4,19 @@ import { buildWsUrl } from '../api/client';
 export function useMatchSocket(matchId, initialLastSeq, callbacks) {
   const [connectionState, setConnectionState] = useState('connecting');
   const lastSeqRef = useRef(initialLastSeq || 0);
+  const initialLastSeqRef = useRef(initialLastSeq || 0);
   const callbacksRef = useRef(callbacks);
   callbacksRef.current = callbacks;
+  initialLastSeqRef.current = initialLastSeq || 0;
 
   useEffect(() => {
-    if (typeof initialLastSeq === 'number' && initialLastSeq > lastSeqRef.current) {
-      lastSeqRef.current = initialLastSeq;
+    if (!matchId) {
+      lastSeqRef.current = 0;
+      return undefined;
     }
-  }, [initialLastSeq]);
 
-  useEffect(() => {
-    if (!matchId) return undefined;
+    // Reset watermark to the newly selected match's loaded sequence before connecting
+    lastSeqRef.current = initialLastSeqRef.current;
 
     let isUnmounted = false;
     let ws = null;

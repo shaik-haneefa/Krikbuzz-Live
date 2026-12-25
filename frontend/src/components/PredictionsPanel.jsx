@@ -168,6 +168,8 @@ export default function PredictionsPanel({ match, recentBalls = [], myPrediction
                   </Typography>
                   {p.points_awarded === null ? (
                     <Chip size="small" label="Pending" variant="outlined" />
+                  ) : p.actual_bucket === null ? (
+                    <Chip size="small" label="Void – 0 points" variant="outlined" />
                   ) : (
                     <Chip
                       size="small"

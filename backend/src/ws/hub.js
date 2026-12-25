@@ -1,15 +1,57 @@
 const { WebSocketServer, WebSocket } = require('ws');
 const { URL } = require('url');
+const config = require('../config/env');
 const { getDb } = require('../db');
 const { formatMatchScoreboard } = require('../services/matchFormatter');
 const { onBallDelivered } = require('../services/simulator');
 
-function createWebSocketHub() {
+function normalizeIp(addr) {
+  if (!addr || typeof addr !== 'string') return '';
+  const trimmed = addr.trim();
+  return trimmed.startsWith('::ffff:') ? trimmed.slice(7) : trimmed;
+}
+
+function createWebSocketHub(options = {}) {
   // matchId -> Set<ClientContext>
   const rooms = new Map();
+  // clientIp -> active connection count
+  const ipConnections = new Map();
+  const maxPayloadBytes = Math.max(1024, Number(options.maxPayloadBytes ?? config.wsMaxPayloadBytes ?? 16384));
+  const maxConnectionsPerIp = Math.max(
+    1,
+    Number(options.maxConnectionsPerIp ?? config.wsMaxConnectionsPerIp ?? 50)
+  );
+  const trustedProxyRaw = options.trustedProxies ?? config.wsTrustedProxies ?? '';
+  const trustedProxySet = new Set(
+    String(trustedProxyRaw)
+      .split(',')
+      .map(normalizeIp)
+      .filter(Boolean)
+  );
+
   let wss = null;
   let unsubscribeSimulator = null;
   let heartbeatTimer = null;
+
+  function extractClientIp(req) {
+    const remoteIp = normalizeIp(req.socket?.remoteAddress) || 'unknown';
+    if (trustedProxySet.size === 0 || !trustedProxySet.has(remoteIp)) {
+      return remoteIp;
+    }
+
+    const xff = req.headers?.['x-forwarded-for'];
+    if (typeof xff !== 'string' || !xff.trim()) {
+      return remoteIp;
+    }
+
+    const hops = xff.split(',').map(normalizeIp).filter(Boolean);
+    for (let i = hops.length - 1; i >= 0; i -= 1) {
+      if (!trustedProxySet.has(hops[i])) {
+        return hops[i];
+      }
+    }
+    return hops[0] || remoteIp;
+  }
 
   function addClientToRoom(matchId, client) {
     if (!rooms.has(matchId)) {
@@ -78,7 +120,7 @@ function createWebSocketHub() {
     const payload = buildBallPayload(matchId, deliveryResult.ball, deliveryResult.match, false);
     broadcastToMatch(matchId, payload);
 
-    if (deliveryResult.overCompleted && deliveryResult.predictionScoring) {
+    if ((deliveryResult.overCompleted || deliveryResult.inningsEnded) && deliveryResult.predictionScoring) {
       broadcastToMatch(matchId, {
         type: 'prediction_scored',
         matchId,
@@ -86,7 +128,9 @@ function createWebSocketHub() {
         over: deliveryResult.completedOverNumber,
         actual_runs: deliveryResult.predictionScoring.actualRuns,
         actual_bucket: deliveryResult.predictionScoring.actualBucket,
-        scored_count: deliveryResult.predictionScoring.scoredCount
+        scored_count: deliveryResult.predictionScoring.scoredCount,
+        voided_count: deliveryResult.predictionScoring.voidedCount || 0,
+        innings_ended: Boolean(deliveryResult.inningsEnded)
       });
     }
   }
@@ -130,9 +174,33 @@ function createWebSocketHub() {
       return;
     }
 
+    // Enforce per-IP connection limit BEFORE allocating a slot or attaching release handlers
+    // so rejected sockets cannot consume or decrement another connection's IP slot.
+    const clientIp = extractClientIp(req);
+    const activeForIp = ipConnections.get(clientIp) || 0;
+    if (activeForIp >= maxConnectionsPerIp) {
+      ws.close(1008, 'Too many WebSocket connections from this IP');
+      return;
+    }
+
+    ipConnections.set(clientIp, activeForIp + 1);
+    let slotReleased = false;
+    const releaseIpSlot = () => {
+      if (slotReleased) return;
+      slotReleased = true;
+      const current = ipConnections.get(clientIp) || 0;
+      if (current <= 1) {
+        ipConnections.delete(clientIp);
+      } else {
+        ipConnections.set(clientIp, current - 1);
+      }
+    };
+
     const client = {
       ws,
       matchId,
+      clientIp,
+      releaseIpSlot,
       state: 'replaying',
       pendingQueue: [],
       lastSentSeq: since,
@@ -146,21 +214,48 @@ function createWebSocketHub() {
       client.isAlive = true;
     });
 
+    ws.on('message', () => {
+      ws.close(1008, 'Unexpected client message');
+    });
+
     ws.on('close', () => {
+      releaseIpSlot();
       removeClientFromRoom(matchId, client);
     });
 
     ws.on('error', () => {
+      releaseIpSlot();
       removeClientFromRoom(matchId, client);
     });
 
-    // Step 1: Replay missed balls strictly in ascending seq order
-    const missedBalls = db
-      .prepare('SELECT * FROM balls WHERE match_id = ? AND seq > ? ORDER BY seq ASC')
-      .all(matchId, since);
+    // Step 1: Replay missed balls strictly in ascending seq order.
+    // For initial fresh connections (since === 0), bound replay to the active cycle
+    // (latest 200 balls) while keeping full seq > since replay for all reconnects (since > 0).
+    let missedBalls;
+    if (since === 0) {
+      missedBalls = db
+        .prepare(
+          `SELECT * FROM (
+             SELECT * FROM balls
+             WHERE match_id = ? AND cycle = ?
+             ORDER BY seq DESC
+             LIMIT 200
+           ) ORDER BY seq ASC`
+        )
+        .all(matchId, matchRow.current_cycle);
+    } else {
+      missedBalls = db
+        .prepare('SELECT * FROM balls WHERE match_id = ? AND seq > ? ORDER BY seq ASC')
+        .all(matchId, since);
+    }
 
     for (const ball of missedBalls) {
       deliverEventToClient(client, buildBallPayload(matchId, ball, null, true));
+    }
+
+    // If current cycle has 0 balls yet after a rollover, advance watermark to matchRow.last_seq
+    if (since === 0 && matchRow.last_seq > client.lastSentSeq) {
+      client.lastSentSeq = matchRow.last_seq;
     }
 
     // Step 2: Drain any live events queued while replay was running
@@ -187,7 +282,8 @@ function createWebSocketHub() {
   function attach(httpServer) {
     wss = new WebSocketServer({
       server: httpServer,
-      path: '/ws'
+      path: '/ws',
+      maxPayload: maxPayloadBytes
     });
 
     wss.on('connection', handleConnection);
@@ -198,6 +294,7 @@ function createWebSocketHub() {
       for (const room of rooms.values()) {
         for (const client of room) {
           if (!client.isAlive) {
+            client.releaseIpSlot?.();
             client.ws.terminate();
             removeClientFromRoom(client.matchId, client);
             continue;
@@ -226,6 +323,15 @@ function createWebSocketHub() {
     return total;
   }
 
+  function getIpConnectionCount(ip) {
+    if (!ip) {
+      let total = 0;
+      for (const count of ipConnections.values()) total += count;
+      return total;
+    }
+    return ipConnections.get(normalizeIp(ip)) || 0;
+  }
+
   function close() {
     if (heartbeatTimer) {
       clearInterval(heartbeatTimer);
@@ -243,6 +349,7 @@ function createWebSocketHub() {
       wss = null;
     }
     rooms.clear();
+    ipConnections.clear();
   }
 
   return {
@@ -250,6 +357,7 @@ function createWebSocketHub() {
     broadcastBall,
     broadcastToMatch,
     getClientCount,
+    getIpConnectionCount,
     close
   };
 }

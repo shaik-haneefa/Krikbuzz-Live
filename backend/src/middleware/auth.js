@@ -22,14 +22,14 @@ function signToken(user) {
       role: user.role
     },
     config.jwtSecret,
-    { expiresIn: config.jwtExpiresIn }
+    { algorithm: 'HS256', expiresIn: config.jwtExpiresIn }
   );
 }
 
 function verifyTokenAndLoadUser(token) {
   let decoded;
   try {
-    decoded = jwt.verify(token, config.jwtSecret);
+    decoded = jwt.verify(token, config.jwtSecret, { algorithms: ['HS256'] });
   } catch (err) {
     throw new AppError(401, 'Invalid or expired authentication token', 'INVALID_TOKEN');
   }

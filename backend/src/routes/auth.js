@@ -15,6 +15,7 @@ const authRateLimit = createUserRateLimitMiddleware({
 });
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const PASSWORD_COMPLEXITY_REGEX = /^(?=.*[a-z])(?=.*[A-Z])(?=.*\d).+$/;
 
 router.post('/signup', authRateLimit, async (req, res, next) => {
   try {
@@ -25,8 +26,18 @@ router.post('/signup', authRateLimit, async (req, res, next) => {
     if (!rawEmail || !EMAIL_REGEX.test(rawEmail)) {
       throw new AppError(400, 'A valid email address is required', 'VALIDATION_ERROR');
     }
-    if (password.length < 6 || password.length > 128) {
-      throw new AppError(400, 'Password must be between 6 and 128 characters', 'VALIDATION_ERROR');
+    if (password.length < 8) {
+      throw new AppError(400, 'Password must be at least 8 characters long', 'VALIDATION_ERROR');
+    }
+    if (Buffer.byteLength(password, 'utf8') > 72) {
+      throw new AppError(400, 'Password must not exceed 72 UTF-8 bytes', 'VALIDATION_ERROR');
+    }
+    if (!PASSWORD_COMPLEXITY_REGEX.test(password)) {
+      throw new AppError(
+        400,
+        'Password must include at least one uppercase letter, one lowercase letter, and one number',
+        'VALIDATION_ERROR'
+      );
     }
     if (!name || name.length < 2 || name.length > 80) {
       throw new AppError(400, 'Name must be between 2 and 80 characters', 'VALIDATION_ERROR');
@@ -57,6 +68,9 @@ router.post('/signup', authRateLimit, async (req, res, next) => {
 
     return res.status(201).json({ token, user });
   } catch (err) {
+    if (String(err.message).includes('UNIQUE constraint failed')) {
+      return next(new AppError(409, 'An account with this email already exists', 'EMAIL_EXISTS'));
+    }
     return next(err);
   }
 });

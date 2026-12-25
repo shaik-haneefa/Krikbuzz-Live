@@ -146,6 +146,20 @@ function scoreCompletedOverInTx(db, { matchId, cycle, innings, overNumber }) {
   };
 }
 
+function settleUnplayedOversInInningsTx(db, { matchId, cycle, innings, afterOverNumber }) {
+  const info = db
+    .prepare(`
+      UPDATE predictions
+      SET points_awarded = 0, actual_runs = NULL, actual_bucket = NULL, scored_at = datetime('now')
+      WHERE match_id = ? AND cycle = ? AND innings = ? AND over_number > ? AND points_awarded IS NULL
+    `)
+    .run(matchId, cycle, innings, afterOverNumber);
+
+  return {
+    voidedCount: Number(info.changes || 0)
+  };
+}
+
 function getLeaderboard(matchId) {
   const db = getDb();
   const match = db.prepare('SELECT id, current_cycle FROM matches WHERE id = ?').get(matchId);
@@ -204,6 +218,7 @@ module.exports = {
   calculatePredictionPoints,
   submitPrediction,
   scoreCompletedOverInTx,
+  settleUnplayedOversInInningsTx,
   getLeaderboard,
   getUserPredictions
 };

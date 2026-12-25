@@ -7,26 +7,26 @@ const config = require('./config/env');
 const healthRouter = require('./routes/health');
 const authRouter = require('./routes/auth');
 const { router: matchesRouter } = require('./routes/matches');
-const { notFoundHandler, errorHandler } = require('./middleware/errorHandler');
+const { AppError, notFoundHandler, errorHandler } = require('./middleware/errorHandler');
 
-function createApp() {
+function createApp(appConfig = config) {
   const app = express();
 
   app.set('trust proxy', 1);
   app.use(helmet());
 
-  const allowedOrigins = config.corsOrigin
+  const allowedOrigins = appConfig.corsOrigin
     .split(',')
     .map((o) => o.trim())
-    .filter(Boolean);
+    .filter((o) => Boolean(o) && o !== '*');
 
   app.use(
     cors({
       origin(origin, callback) {
-        if (!origin || allowedOrigins.includes('*') || allowedOrigins.includes(origin)) {
+        if (!origin || allowedOrigins.includes(origin)) {
           return callback(null, true);
         }
-        return callback(new Error('Origin not allowed by CORS'));
+        return callback(new AppError(403, 'Origin not allowed by CORS', 'CORS_FORBIDDEN'));
       },
       credentials: true
     })

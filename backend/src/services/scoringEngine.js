@@ -1,6 +1,9 @@
 const { runInTransaction } = require('../db');
 const { formatOvers, calculateRunRate, formatMatchScoreboard } = require('./matchFormatter');
-const { scoreCompletedOverInTx } = require('./predictionService');
+const {
+  scoreCompletedOverInTx,
+  settleUnplayedOversInInningsTx
+} = require('./predictionService');
 const { AppError } = require('../middleware/errorHandler');
 
 const TEAM_ROSTERS = {
@@ -51,6 +54,14 @@ const TEAM_ROSTERS = {
 };
 
 const WICKET_TYPES = ['bowled', 'caught', 'lbw', 'caught', 'run out', 'stumped'];
+const VALID_WICKET_TYPES = ['bowled', 'caught', 'lbw', 'run out', 'stumped'];
+const ALLOWED_WICKETS_BY_EXTRA = {
+  none: VALID_WICKET_TYPES,
+  wide: ['stumped', 'run out'],
+  noball: ['run out'],
+  bye: ['run out'],
+  legbye: ['run out']
+};
 
 function getRoster(teamName) {
   if (TEAM_ROSTERS[teamName]) return TEAM_ROSTERS[teamName];
@@ -134,7 +145,39 @@ function normalizeDelivery(match, customDelivery = null) {
   const totalRuns = batsmanRuns + extraRuns;
   const isFour = batsmanRuns === 4 ? 1 : 0;
   const isSix = batsmanRuns === 6 ? 1 : 0;
-  const wicketType = isWicket ? raw.wicket_type || 'caught' : null;
+
+  let wicketType = null;
+  if (!isWicket) {
+    if (raw.wicket_type !== undefined && raw.wicket_type !== null && raw.wicket_type !== '') {
+      throw new AppError(400, 'wicket_type cannot be set when is_wicket is false', 'VALIDATION_ERROR');
+    }
+  } else {
+    if (raw.wicket_type !== undefined && raw.wicket_type !== null && raw.wicket_type !== '') {
+      if (typeof raw.wicket_type !== 'string' || !VALID_WICKET_TYPES.includes(raw.wicket_type)) {
+        throw new AppError(
+          400,
+          `Unsupported wicket_type: ${raw.wicket_type}. Must be one of: ${VALID_WICKET_TYPES.join(', ')}`,
+          'VALIDATION_ERROR'
+        );
+      }
+      wicketType = raw.wicket_type;
+    } else if (extraType === 'wide') {
+      wicketType = 'stumped';
+    } else if (extraType === 'noball' || extraType === 'bye' || extraType === 'legbye') {
+      wicketType = 'run out';
+    } else {
+      wicketType = 'caught';
+    }
+
+    const allowedForExtra = ALLOWED_WICKETS_BY_EXTRA[extraType || 'none'];
+    if (!allowedForExtra.includes(wicketType)) {
+      throw new AppError(
+        400,
+        `Wicket type '${wicketType}' is not valid on '${extraType || 'legal'}' delivery`,
+        'VALIDATION_ERROR'
+      );
+    }
+  }
 
   let eventLabel = String(totalRuns);
   if (isWicket && totalRuns === 0) eventLabel = 'W';
@@ -425,13 +468,24 @@ function recordNextDelivery(matchId, customDelivery = null) {
     const updatedMatchRow = db.prepare('SELECT * FROM matches WHERE id = ?').get(match.id);
 
     let predictionScoring = null;
-    if (overCompleted) {
+    if (overCompleted || inningsEnded) {
       predictionScoring = scoreCompletedOverInTx(db, {
         matchId: match.id,
         cycle: match.current_cycle,
         innings,
         overNumber
       });
+    }
+    if (inningsEnded) {
+      const voidSettlement = settleUnplayedOversInInningsTx(db, {
+        matchId: match.id,
+        cycle: match.current_cycle,
+        innings,
+        afterOverNumber: overNumber
+      });
+      if (predictionScoring) {
+        predictionScoring.voidedCount = voidSettlement.voidedCount;
+      }
     }
 
     return {

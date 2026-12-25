@@ -8,6 +8,7 @@ const { createWebSocketHub, setActiveHub } = require('../src/ws/hub');
 const { stepMatch } = require('../src/services/simulator');
 const { flushPendingCommentary } = require('../src/services/commentaryService');
 const { setAiClientForTests } = require('../src/services/geminiService');
+const { apiRateLimiter } = require('../src/middleware/rateLimit');
 
 describe('Phase 7: Asynchronous AI Commentary & Grounded Ask the Match', () => {
   const app = createApp();
@@ -53,6 +54,7 @@ describe('Phase 7: Asynchronous AI Commentary & Grounded Ask the Match', () => {
   afterEach(async () => {
     await flushPendingCommentary();
     setAiClientForTests(null);
+    apiRateLimiter.reset();
   });
 
   afterAll(async () => {
@@ -212,5 +214,21 @@ describe('Phase 7: Asynchronous AI Commentary & Grounded Ask the Match', () => {
       .post('/api/matches/ai-match/ask')
       .send({ question: '   ' });
     expect(qEmpty.statusCode).toBe(400);
+  });
+
+  test('POST /api/matches/:id/ask enforces 15 requests per 60s rate limit and returns HTTP 429', async () => {
+    apiRateLimiter.reset();
+    for (let i = 0; i < 15; i += 1) {
+      const res = await request(app)
+        .post('/api/matches/ai-match/ask')
+        .send({ question: 'What is the current score?' });
+      expect(res.statusCode).toBe(200);
+    }
+
+    const blocked = await request(app)
+      .post('/api/matches/ai-match/ask')
+      .send({ question: 'What is the current score?' });
+    expect(blocked.statusCode).toBe(429);
+    expect(blocked.body.code).toBe('RATE_LIMITED');
   });
 });

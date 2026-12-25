@@ -31,12 +31,20 @@ export default function SignupPage() {
       setError('Name must be at least 2 characters.');
       return;
     }
-    if (!email.includes('@')) {
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) {
       setError('Please enter a valid email address.');
       return;
     }
-    if (password.length < 6) {
-      setError('Password must be at least 6 characters.');
+    if (password.length < 8) {
+      setError('Password must be at least 8 characters.');
+      return;
+    }
+    if (new TextEncoder().encode(password).length > 72) {
+      setError('Password must not exceed 72 UTF-8 bytes.');
+      return;
+    }
+    if (!/^(?=.*[a-z])(?=.*[A-Z])(?=.*\d).+$/.test(password)) {
+      setError('Password must include uppercase, lowercase, and a number.');
       return;
     }
 
@@ -94,7 +102,7 @@ export default function SignupPage() {
                 onChange={(e) => setPassword(e.target.value)}
                 required
                 fullWidth
-                helperText="Minimum 6 characters"
+                helperText="Minimum 8 chars (max 72 UTF-8 bytes) with uppercase, lowercase, and a number"
                 autoComplete="new-password"
               />
               <Button type="submit" variant="contained" size="large" fullWidth disabled={submitting}>

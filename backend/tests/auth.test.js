@@ -1,7 +1,9 @@
 const request = require('supertest');
 const bcrypt = require('bcrypt');
+const jwt = require('jsonwebtoken');
 const { createApp } = require('../src/app');
 const { getDb } = require('../src/db');
+const config = require('../src/config/env');
 
 describe('Phase 2: Authentication, Roles & Match APIs', () => {
   const app = createApp();
@@ -50,6 +52,21 @@ describe('Phase 2: Authentication, Roles & Match APIs', () => {
       name: 'A'
     });
     expect(bad.statusCode).toBe(400);
+
+    // Concurrent duplicate signups must return 201 + 409 (never 500)
+    const [c1, c2] = await Promise.all([
+      request(app).post('/api/auth/signup').send({
+        email: 'race-fan@example.com',
+        password: 'SecurePass123',
+        name: 'Race Fan'
+      }),
+      request(app).post('/api/auth/signup').send({
+        email: 'race-fan@example.com',
+        password: 'SecurePass123',
+        name: 'Race Fan'
+      })
+    ]);
+    expect([c1.statusCode, c2.statusCode].sort()).toEqual([201, 409]);
   });
 
   test('POST /api/auth/login validates credentials accurately', async () => {
@@ -170,5 +187,77 @@ describe('Phase 2: Authentication, Roles & Match APIs', () => {
 
     const missingMatch = await request(app).get('/api/matches/nonexistent');
     expect(missingMatch.statusCode).toBe(404);
+  });
+
+  test('P1 JWT security: enforces HS256 algorithm pinning and 32-byte UTF-8 secret in production', async () => {
+    const unsignedHeader = Buffer.from(JSON.stringify({ alg: 'none', typ: 'JWT' })).toString('base64url');
+    const payload = Buffer.from(JSON.stringify({ sub: 1, role: 'fan' })).toString('base64url');
+    const noneToken = `${unsignedHeader}.${payload}.`;
+
+    const noneRes = await request(app)
+      .get('/api/auth/me')
+      .set('Authorization', `Bearer ${noneToken}`);
+    expect(noneRes.statusCode).toBe(401);
+
+    const hs512Token = jwt.sign({ sub: 1, role: 'fan' }, config.jwtSecret, { algorithm: 'HS512' });
+    const hs512Res = await request(app)
+      .get('/api/auth/me')
+      .set('Authorization', `Bearer ${hs512Token}`);
+    expect(hs512Res.statusCode).toBe(401);
+
+    expect(() =>
+      config.buildConfig({
+        NODE_ENV: 'production',
+        JWT_SECRET: 'a'.repeat(31),
+        CORS_ORIGIN: 'https://app.example.com'
+      })
+    ).toThrow(/32 UTF-8 bytes/);
+
+    const validProd = config.buildConfig({
+      NODE_ENV: 'production',
+      JWT_SECRET: 'é'.repeat(16), // 16 chars, 32 UTF-8 bytes
+      CORS_ORIGIN: 'https://app.example.com'
+    });
+    expect(Buffer.byteLength(validProd.jwtSecret, 'utf8')).toBe(32);
+  });
+
+  test('P1 Password security: enforces 8+ chars, complexity, 72-byte UTF-8 max on signup, and preserves legacy login', async () => {
+    const weakCases = [
+      'Pass12', // < 8 chars
+      'password123', // missing uppercase
+      'PASSWORD123', // missing lowercase
+      'PasswordOnly', // missing digit
+      'Aa1' + 'x'.repeat(70), // 73 ASCII bytes (> 72)
+      'Aa1' + '😀'.repeat(18) // 21 JS chars, 75 UTF-8 bytes (> 72)
+    ];
+
+    for (const pw of weakCases) {
+      const res = await request(app).post('/api/auth/signup').send({
+        email: `weak-${Math.random()}@example.com`,
+        password: pw,
+        name: 'Weak Test'
+      });
+      expect(res.statusCode).toBe(400);
+    }
+
+    // Exact 72-byte UTF-8 password succeeds
+    const maxRes = await request(app).post('/api/auth/signup').send({
+      email: 'maxbytes@example.com',
+      password: 'Aa1' + 'x'.repeat(69),
+      name: 'Max Bytes'
+    });
+    expect(maxRes.statusCode).toBe(201);
+
+    // Existing account with legacy 6-char password can still log in
+    const legacyHash = await bcrypt.hash('legacy', 10);
+    getDb()
+      .prepare("INSERT INTO users (email, password_hash, name, role) VALUES (?, ?, ?, 'fan')")
+      .run('legacy@example.com', legacyHash, 'Legacy User');
+
+    const legacyLogin = await request(app).post('/api/auth/login').send({
+      email: 'legacy@example.com',
+      password: 'legacy'
+    });
+    expect(legacyLogin.statusCode).toBe(200);
   });
 });
